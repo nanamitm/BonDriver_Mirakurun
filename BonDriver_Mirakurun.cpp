@@ -409,12 +409,18 @@ static bool HttpGet(const std::string &path, int &statusCode, std::string &body,
 
 static int Init(HMODULE hModule)
 {
-	::GetModuleFileNameA(hModule, g_IniFilePath, _countof(g_IniFilePath));
-	
-	char* p = strrchr(g_IniFilePath, '.');
+	const DWORD dwPathLen = ::GetModuleFileNameA(hModule, g_IniFilePath, _countof(g_IniFilePath));
+	if (dwPathLen == 0 || dwPathLen >= _countof(g_IniFilePath)) return -1;
+
+	char* pSep = strrchr(g_IniFilePath, '\\');
+	char* pSlash = strrchr(g_IniFilePath, '/');
+	if (pSlash && (!pSep || pSlash > pSep)) pSep = pSlash;
+	char* p = strrchr(pSep ? pSep + 1 : g_IniFilePath, '.');
 	if (!p) return -1;
 	p++;
-	strcpy_s(p, 16, "ini");
+	const size_t remaining = _countof(g_IniFilePath) - static_cast<size_t>(p - g_IniFilePath);
+	if (remaining < sizeof("ini")) return -1;
+	strcpy_s(p, remaining, "ini");
 
 	HANDLE hFile = ::CreateFileA(g_IniFilePath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 	if (hFile == INVALID_HANDLE_VALUE) return -2;
@@ -428,15 +434,18 @@ static int Init(HMODULE hModule)
 	g_Priority = ::GetPrivateProfileIntA("GLOBAL", "PRIORITY", 0, g_IniFilePath);
 	g_Service_Split = ::GetPrivateProfileIntA("GLOBAL", "SERVICE_SPLIT", 0, g_IniFilePath);
 
-	setlocale(LC_ALL, "japanese");
-
 	{
 		char szMmtTypes[256];
 		::GetPrivateProfileStringA("GLOBAL", "MMT_TYPES", "BS4K", szMmtTypes, _countof(szMmtTypes), g_IniFilePath);
 		g_MmtTypes.clear();
 		char* pCtx = nullptr;
 		for (char* p = strtok_s(szMmtTypes, ",", &pCtx); p; p = strtok_s(nullptr, ",", &pCtx)) {
-			g_MmtTypes.push_back(p);
+			while (*p == ' ' || *p == '\t') p++;
+			size_t len = strlen(p);
+			while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t')) len--;
+			if (len > 0) {
+				g_MmtTypes.emplace_back(p, len);
+			}
 		}
 	}
 
@@ -452,8 +461,14 @@ static int Init(HMODULE hModule)
 
 	if (g_MagicPacket_Enable) {
 		::GetPrivateProfileStringA("GLOBAL", "MAGICPACKET_TARGETMAC", "00:00:00:00:00:00", g_MagicPacket_TargetMAC, _countof(g_MagicPacket_TargetMAC), g_IniFilePath);
+		if (strlen(g_MagicPacket_TargetMAC) != 17) {
+			return -2;
+		}
 
 		for (int i = 0; i < 6; i++) {
+			if (i < 5 && g_MagicPacket_TargetMAC[i * 3 + 2] != ':' && g_MagicPacket_TargetMAC[i * 3 + 2] != '-') {
+				return -2;
+			}
 			BYTE b = 0;
 			char *p = &g_MagicPacket_TargetMAC[i * 3];
 			for (int j = 0; j < 2; j++) {
