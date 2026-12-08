@@ -309,6 +309,26 @@ static bool DecodeHttpBody(const std::string &header, std::string &body)
 	return true;
 }
 
+static bool SendAll(SOCKET sock, const char *data, size_t len)
+{
+	size_t sent = 0;
+	while (sent < len) {
+		const int n = send(sock, data + sent, static_cast<int>(len - sent), 0);
+		if (n <= 0) return false;
+		sent += static_cast<size_t>(n);
+	}
+	return true;
+}
+
+static std::string FormatHostHeader(const char *host, const char *port)
+{
+	std::string h(host);
+	if (h.find(':') != std::string::npos && (h.empty() || h.front() != '[')) {
+		h = "[" + h + "]";
+	}
+	return h + ":" + std::string(port);
+}
+
 // MirakurunのAPIにHTTP GETし、ステータスコードとボディを得る
 // (チャンネル一覧の取得にだけ使う小さなクライアント。ストリームの受信はこれを通さず、
 //  SetChannel()が直接ソケットを読む)
@@ -352,14 +372,14 @@ static bool HttpGet(const std::string &path, int &statusCode, std::string &body,
 
 	// HTTP/1.0 + Connection: close なので、応答は接続が閉じるまで読めばよい
 	const std::string request = "GET " + path + " HTTP/1.0\r\n"
-		"Host: " + std::string(g_ServerHost) + ":" + std::string(g_ServerPort) + "\r\n"
+		"Host: " + FormatHostHeader(g_ServerHost, g_ServerPort) + "\r\n"
 		"User-Agent: " TUNER_NAME "\r\n"
 		"Accept: application/json\r\n"
 		"Accept-Encoding: identity\r\n"
 		"Connection: close\r\n"
 		"\r\n";
 
-	if (send(sock, request.c_str(), (int)request.length(), 0) < 0) {
+	if (!SendAll(sock, request.data(), request.size())) {
 		closesocket(sock);
 		return false;
 	}
@@ -745,15 +765,18 @@ const BOOL CBonTuner::OpenTuner()
 				memcpy(&magicpacket[i * 6 + 6], g_MagicPacket_TargetMAC, 6);
 			}
 			SOCKET s = socket(PF_INET, SOCK_DGRAM, 0);
-			if (s == SOCKET_ERROR) {
+			if (s == INVALID_SOCKET) {
 				return FALSE;
 			}
+			BOOL bBroadcast = TRUE;
+			::setsockopt(s, SOL_SOCKET, SO_BROADCAST, (const char *)&bBroadcast, sizeof(bBroadcast));
 			SOCKADDR_IN addr{};
 			addr.sin_family = AF_INET;
 			addr.sin_port = htons(9);
 			addr.sin_addr.S_un.S_addr = inet_addr(g_MagicPacket_TargetIP);
 
 			sendto(s, magicpacket, sizeof(magicpacket), 0, (LPSOCKADDR)&addr, sizeof(addr));
+			closesocket(s);
 
 			ULONGLONG LastTime = ::GetTickCount64();
 			int countdown = 0;
@@ -764,34 +787,24 @@ const BOOL CBonTuner::OpenTuner()
 					struct addrinfo* ai;
 
 					memset(&hints, 0, sizeof(hints));
-					hints.ai_family = AF_INET6;	//IPv6優先
+					hints.ai_family = AF_UNSPEC;
 					hints.ai_socktype = SOCK_STREAM;
 					hints.ai_protocol = IPPROTO_TCP;
 					hints.ai_flags = AI_NUMERICSERV;
 					if (getaddrinfo(g_ServerHost, g_ServerPort, &hints, &res) != 0) {
-						//printf("getaddrinfo(): %s\n", gai_strerror(err));
-						hints.ai_family = AF_INET;	//IPv4限定
-						if (getaddrinfo(g_ServerHost, g_ServerPort, &hints, &res) != 0) {
-							throw 1UL;
-						}
+						throw 1UL;
 					}
 
+					SOCKET probeSock = INVALID_SOCKET;
 					for (ai = res; ai; ai = ai->ai_next) {
-						m_sock = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-						if (m_sock == INVALID_SOCKET) {
-							continue;
-						}
-
-						if (connect(m_sock, ai->ai_addr, (int)ai->ai_addrlen) >= 0) {
-							// OK
+						probeSock = ConnectWithTimeout(ai, 5000);
+						if (probeSock != INVALID_SOCKET) {
 							break;
 						}
-						closesocket(m_sock);
-						m_sock = INVALID_SOCKET;
 					}
 					freeaddrinfo(res);
 
-					if (m_sock == INVALID_SOCKET) {
+					if (probeSock == INVALID_SOCKET) {
 						TCHAR szDebugOut[128];
 						::StringCbPrintf(szDebugOut, _countof(szDebugOut), TEXT("%s: CBonTuner::OpenTuner() connection error %d\n"), TEXT(TUNER_NAME), WSAGetLastError());
 						::OutputDebugString(szDebugOut);
@@ -799,7 +812,9 @@ const BOOL CBonTuner::OpenTuner()
 					}
 
 					const char serverRequest[] = "GET / HTTP/1.0\r\n\r\n";
-					if (send(m_sock, serverRequest, (int)strlen(serverRequest), 0) < 0) {
+					const bool bSent = SendAll(probeSock, serverRequest, sizeof(serverRequest) - 1);
+					closesocket(probeSock);
+					if (!bSent) {
 						TCHAR szDebugOut[128];
 						::StringCbPrintf(szDebugOut, _countof(szDebugOut), TEXT("%s: CBonTuner::OpenTuner() send error %d\n"), TEXT(TUNER_NAME), WSAGetLastError());
 						::OutputDebugString(szDebugOut);
@@ -1551,7 +1566,7 @@ const BOOL CBonTuner::SetChannel(const DWORD dwSpace, const DWORD dwChannel)
 
 			const ULONGLONG dwConnectDone = ::GetTickCount64();
 
-			if (send(m_sock, serverRequest.c_str(), (int)serverRequest.length(), 0) < 0) {
+			if (!SendAll(m_sock, serverRequest.data(), serverRequest.size())) {
 				TCHAR szDebugOut[128];
 				::StringCbPrintf(szDebugOut, _countof(szDebugOut), TEXT("%s: CBonTuner::OpenTuner() send error %d\n"), TEXT(TUNER_NAME), WSAGetLastError());
 				::OutputDebugString(szDebugOut);
