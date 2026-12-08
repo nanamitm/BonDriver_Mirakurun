@@ -850,6 +850,13 @@ const BOOL CBonTuner::OpenTuner()
 
 void CBonTuner::CloseTuner()
 {
+	CAutoLock lock(m_ChannelLock);
+	CloseStream();
+	m_bTunerOpen = false;
+}
+
+void CBonTuner::CloseStream()
+{
 	// SetChannel()/CloseTuner()の多重呼び出しを排他する
 	// (同一スレッドからSetChannel()経由で再入した場合はCRITICAL_SECTIONの
 	//  性質上ブロックしない)
@@ -1005,6 +1012,7 @@ const DWORD CBonTuner::WaitTsStream(const DWORD dwTimeOut)
 const DWORD CBonTuner::GetReadyCount()
 {
 	// 取り出し可能TSデータ数を取得する
+	CAutoLock lock(m_CriticalSection);
 	return m_dwReadyReqNum;
 }
 
@@ -1026,6 +1034,10 @@ const BOOL CBonTuner::GetTsStream(BYTE *pDst, DWORD *pdwSize, DWORD *pdwRemain)
 
 const BOOL CBonTuner::GetTsStream(BYTE **ppDst, DWORD *pdwSize, DWORD *pdwRemain)
 {
+	if (!ppDst || !pdwSize || !pdwRemain) {
+		return FALSE;
+	}
+
 #ifdef ENABLE_MMT4K
 	// MMT/TLV(4K/8K)チャンネルの場合、変換済みTSはMmtConvertThreadが
 	// m_MmtOutputQueueに貯めている。ここでは払い出すだけで、重い
@@ -1047,27 +1059,22 @@ const BOOL CBonTuner::GetTsStream(BYTE **ppDst, DWORD *pdwSize, DWORD *pdwRemain
 	}
 #endif
 
+	// TSデータをバッファから取り出す(PurgeTsStream()との競合によるアンダーフロー防止のためロック内で判定する)
+	CAutoLock lock(m_CriticalSection);
 	if (!m_pIoGetReq) {
 		return FALSE;
 	}
 
-	// TSデータをバッファから取り出す
 	if (m_dwReadyReqNum) {
 		if (m_pIoGetReq->dwState == IORS_RECV) {
-
-			// データコピー
-			BYTE* pRawData = m_pIoGetReq->RxdBuff;
-			DWORD dwRawSize = m_pIoGetReq->dwRxdSize;
+			// データ取得
+			*ppDst = m_pIoGetReq->RxdBuff;
+			*pdwSize = m_pIoGetReq->dwRxdSize;
 
 			// バッファ位置を進める
-			::EnterCriticalSection(&m_CriticalSection);
 			m_pIoGetReq = m_pIoGetReq->pNext;
 			m_dwReadyReqNum--;
 			*pdwRemain = m_dwReadyReqNum;
-			::LeaveCriticalSection(&m_CriticalSection);
-
-			*ppDst = pRawData;
-			*pdwSize = dwRawSize;
 
 			return TRUE;
 		}
@@ -1191,7 +1198,7 @@ CBonTuner::AsyncIoReq * CBonTuner::AllocIoReqBuff(const DWORD dwBuffNum)
 	}
 
 	// メモリを確保する
-	AsyncIoReq *pNewBuff = new AsyncIoReq [dwBuffNum];
+	AsyncIoReq *pNewBuff = new (std::nothrow) AsyncIoReq [dwBuffNum];
 	if (!pNewBuff) {
 		return NULL;
 	}
@@ -1239,8 +1246,13 @@ DWORD WINAPI CBonTuner::PushIoThread(LPVOID pParam)
 		//  そこへ新規WSARecvを発行すると未読データを上書き破壊してしまう。
 		//  消費側が追いつかない場合はここで待たせ、TCPの受信バッファ側に
 		//  自然にバックプレッシャーをかける)
-		if (pThis->m_dwBusyReqNum < REQRESERVNUM &&
-			(pThis->m_dwBusyReqNum + pThis->m_dwReadyReqNum) < ASYNCBUFFSIZE) {
+		DWORD dwBusy = 0, dwReady = 0;
+		{
+			CAutoLock lock(pThis->m_CriticalSection);
+			dwBusy = pThis->m_dwBusyReqNum;
+			dwReady = pThis->m_dwReadyReqNum;
+		}
+		if (dwBusy < REQRESERVNUM && (dwBusy + dwReady) < ASYNCBUFFSIZE) {
 
 			// ドライバにTSデータリクエストを発行する(HTTPなので受信要求のみ)
 			if (!pThis->PushIoRequest(pThis->m_sock)) {
@@ -1269,7 +1281,12 @@ DWORD WINAPI CBonTuner::PopIoThread(LPVOID pParam)
 	while (pThis->m_bLoopIoThread) {
 
 		// 処理済データがあればリクエストを完了する
-		if (pThis->m_dwBusyReqNum) {
+		DWORD dwBusy = 0;
+		{
+			CAutoLock lock(pThis->m_CriticalSection);
+			dwBusy = pThis->m_dwBusyReqNum;
+		}
+		if (dwBusy) {
 
 			// リクエストを完了する
 			if (!pThis->PopIoRequest(pThis->m_sock)) {
@@ -1429,8 +1446,8 @@ const BOOL CBonTuner::PopIoRequest(SOCKET sock)
 	::CloseHandle(m_pIoPopReq->OverLapped.hEvent);
 	m_pIoPopReq->OverLapped.hEvent = NULL;
 
-	if (!bRet) {
-		// The completed error no longer owns an event or pending I/O.
+	if (!bRet || m_pIoPopReq->dwRxdSize == 0) {
+		// The completed error or clean EOF no longer owns an event or pending I/O.
 		m_pIoPopReq->dwState = IORS_IDLE;
 		return FALSE;
 	}
@@ -1454,7 +1471,8 @@ const BOOL CBonTuner::PopIoRequest(SOCKET sock)
 // チャンネル設定
 const BOOL CBonTuner::SetChannel(const BYTE bCh)
 {
-	return SetChannel((DWORD)0,(DWORD)bCh - 13);
+	if (bCh < 13) return FALSE;
+	return SetChannel((DWORD)0, (DWORD)(bCh - 13));
 }
 
 
@@ -1474,7 +1492,7 @@ const BOOL CBonTuner::SetChannel(const DWORD dwSpace, const DWORD dwChannel)
 	const ULONGLONG dwSetChannelStart = ::GetTickCount64();
 
 	// 一旦クローズ
-	CloseTuner();
+	CloseStream();
 
 	{
 		TCHAR szDebugOut[128];
@@ -1503,19 +1521,19 @@ const BOOL CBonTuner::SetChannel(const DWORD dwSpace, const DWORD dwChannel)
 	m_bMmtStreamAvailable.store(m_bMmtMode, std::memory_order_release);
 #endif
 
-	// バッファ確保
-	if (!(m_pIoReqBuff = AllocIoReqBuff(ASYNCBUFFSIZE))) {
-		return FALSE;
-	}
-
-	// バッファ位置同期
-	m_pIoPushReq = m_pIoReqBuff;
-	m_pIoPopReq = m_pIoReqBuff;
-	m_pIoGetReq = m_pIoReqBuff;
-	m_dwBusyReqNum = 0;
-	m_dwReadyReqNum = 0;
-
 	try{
+		// バッファ確保
+		if (!(m_pIoReqBuff = AllocIoReqBuff(ASYNCBUFFSIZE))) {
+			throw 7UL;
+		}
+
+		// バッファ位置同期
+		m_pIoPushReq = m_pIoReqBuff;
+		m_pIoPopReq = m_pIoReqBuff;
+		m_pIoGetReq = m_pIoReqBuff;
+		m_dwBusyReqNum = 0;
+		m_dwReadyReqNum = 0;
+
 		std::string serverRequest = "GET " + url +" HTTP/1.0\r\nX-Mirakurun-Priority: " + std::to_string(g_Priority) + "\r\n\r\n";
 
 		// 接続を張り直すリトライはせず、1回の接続でサーバーの応答を待ち続ける
@@ -1544,7 +1562,7 @@ const BOOL CBonTuner::SetChannel(const DWORD dwSpace, const DWORD dwChannel)
 
 			if (m_sock == INVALID_SOCKET) {
 				TCHAR szDebugOut[128];
-				::StringCbPrintf(szDebugOut, _countof(szDebugOut), TEXT("%s: CBonTuner::OpenTuner() connection error %d\n"), TEXT(TUNER_NAME), WSAGetLastError());
+				::StringCbPrintf(szDebugOut, _countof(szDebugOut), TEXT("%s: CBonTuner::SetChannel() connection error %d\n"), TEXT(TUNER_NAME), WSAGetLastError());
 				::OutputDebugString(szDebugOut);
 				throw 1UL;
 			}
@@ -1553,7 +1571,7 @@ const BOOL CBonTuner::SetChannel(const DWORD dwSpace, const DWORD dwChannel)
 
 			if (send(m_sock, serverRequest.c_str(), (int)serverRequest.length(), 0) < 0) {
 				TCHAR szDebugOut[128];
-				::StringCbPrintf(szDebugOut, _countof(szDebugOut), TEXT("%s: CBonTuner::OpenTuner() send error %d\n"), TEXT(TUNER_NAME), WSAGetLastError());
+				::StringCbPrintf(szDebugOut, _countof(szDebugOut), TEXT("%s: CBonTuner::SetChannel() send error %d\n"), TEXT(TUNER_NAME), WSAGetLastError());
 				::OutputDebugString(szDebugOut);
 				throw 1UL;
 			}
@@ -1618,10 +1636,10 @@ const BOOL CBonTuner::SetChannel(const DWORD dwSpace, const DWORD dwChannel)
 	} catch (const DWORD dwErrorStep) {
 		// エラー発生
 		TCHAR szDebugOut[1024];
-		::StringCbPrintf(szDebugOut, _countof(szDebugOut), TEXT("%s: CBonTuner::OpenTuner() dwErrorStep = %lu (SetChannel elapsed = %llu ms)\n"), TEXT(TUNER_NAME), dwErrorStep, ::GetTickCount64() - dwSetChannelStart);
+		::StringCbPrintf(szDebugOut, _countof(szDebugOut), TEXT("%s: CBonTuner::SetChannel() dwErrorStep = %lu (SetChannel elapsed = %llu ms)\n"), TEXT(TUNER_NAME), dwErrorStep, ::GetTickCount64() - dwSetChannelStart);
 		::OutputDebugString(szDebugOut);
 
-		CloseTuner();
+		CloseStream();
 		return FALSE;
 	}
 
