@@ -26,6 +26,7 @@
 #define ASYNCBUFFTIME		8											// バッファ長 = 8秒
 #define ASYNCBUFF_ASSUMED_BPS	( 128 * 1024 * 1024 / 8 )				// 想定ピークレート(バイト/秒) = 128Mbps
 #define ASYNCBUFFSIZE		( ASYNCBUFF_ASSUMED_BPS / TSDATASIZE * ASYNCBUFFTIME )
+#define MAX_MMT_OUTPUT_QUEUE_BYTES	( 64UL * 1024UL * 1024UL )		// MMT変換済みキュー上限(64MB)
 
 #define REQRESERVNUM		8				// 非同期リクエスト予約数 //before 16
 #define REQPOLLINGWAIT		20				// 非同期リクエストポーリング間隔(ms) //before 10
@@ -661,6 +662,8 @@ CBonTuner::CBonTuner()
 
 CBonTuner::~CBonTuner()
 {
+	m_pThis = NULL;
+
 	// 開かれてる場合は閉じる
 	CloseTuner();
 
@@ -675,8 +678,6 @@ CBonTuner::~CBonTuner()
 	if (m_bWsaInit) {
 		WSACleanup();
 	}
-
-	m_pThis = NULL;
 }
 
 void CBonTuner::InitChannel()
@@ -1004,6 +1005,12 @@ const DWORD CBonTuner::WaitTsStream(const DWORD dwTimeOut)
 
 const DWORD CBonTuner::GetReadyCount()
 {
+#ifdef ENABLE_MMT4K
+	if (m_bMmtMode) {
+		CAutoLock lock(m_MmtLock);
+		return m_MmtOutputQueue.empty() ? 0UL : 1UL;
+	}
+#endif
 	// 取り出し可能TSデータ数を取得する
 	return m_dwReadyReqNum;
 }
@@ -1102,8 +1109,8 @@ void CBonTuner::PurgeTsStream()
 		m_pMmt4kConverter->Reset();
 	}
 	m_MmtOutputQueue.clear();
-	::LeaveCriticalSection(&m_MmtLock);
 	m_MmtOutputBuffer.clear();
+	::LeaveCriticalSection(&m_MmtLock);
 #endif
 }
 
@@ -1309,6 +1316,17 @@ DWORD WINAPI CBonTuner::MmtConvertThread(LPVOID pParam)
 
 	while (pThis->m_bLoopIoThread) {
 
+		// 変換済みキューが上限に達している場合はバックプレッシャーをかける
+		bool bQueueFull = false;
+		{
+			CAutoLock lock(pThis->m_MmtLock);
+			bQueueFull = (pThis->m_MmtOutputQueue.size() >= MAX_MMT_OUTPUT_QUEUE_BYTES);
+		}
+		if (bQueueFull) {
+			::Sleep(REQPOLLINGWAIT);
+			continue;
+		}
+
 		// 生データを1コマ取り出す(GetTsStream()と同じリング操作)。
 		// スロットの内容はロック区間内でローカルバッファへコピーしてから使う。
 		// (ロック解放後だと、そのスロットはPushIoThreadに再利用され得るため、
@@ -1337,15 +1355,20 @@ DWORD WINAPI CBonTuner::MmtConvertThread(LPVOID pParam)
 		}
 
 		// MMT/TLV→TS変換(重い処理はここに隔離する)
+		bool bHasOutput = false;
 		::EnterCriticalSection(&pThis->m_MmtLock);
 		if (pThis->m_bLoopIoThread && generation == pThis->m_MmtGeneration.load() && pThis->m_pMmt4kConverter) {
 			pThis->m_pMmt4kConverter->Push(localBuf, dwRawSize);
 			std::vector<uint8_t> out = pThis->m_pMmt4kConverter->TakeOutput();
 			if (!out.empty()) {
 				pThis->m_MmtOutputQueue.insert(pThis->m_MmtOutputQueue.end(), out.begin(), out.end());
+				bHasOutput = true;
 			}
 		}
 		::LeaveCriticalSection(&pThis->m_MmtLock);
+		if (bHasOutput && pThis->m_hOnStreamEvent) {
+			::SetEvent(pThis->m_hOnStreamEvent);
+		}
 	}
 
 	return 0;
@@ -1487,9 +1510,14 @@ const BOOL CBonTuner::SetChannel(const DWORD dwSpace, const DWORD dwChannel)
 	if (m_bMmtMode) {
 		if (!m_pMmt4kConverter) {
 			m_pMmt4kConverter = std::make_unique<Mmt4kConverter>();
+			m_bMmtConverterInit = false;
 		}
-		if (!m_pMmt4kConverter->Init(g_Mmt4kSmartCardReaderName, g_Mmt4kCasProxyServer, g_Mmt4kCustomWinscardDLL, g_Mmt4kConvertResolutionGaiji != 0, g_Mmt4kUseSmartCard != 0)) {
-			return FALSE;
+		if (!m_bMmtConverterInit) {
+			if (!m_pMmt4kConverter->Init(g_Mmt4kSmartCardReaderName, g_Mmt4kCasProxyServer, g_Mmt4kCustomWinscardDLL, g_Mmt4kConvertResolutionGaiji != 0, g_Mmt4kUseSmartCard != 0)) {
+				m_pMmt4kConverter.reset();
+				return FALSE;
+			}
+			m_bMmtConverterInit = true;
 		}
 		m_pMmt4kConverter->Reset();
 	}

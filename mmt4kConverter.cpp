@@ -124,6 +124,8 @@ bool Mmt4kConverter::Init(const std::string& smartCardReaderName, const std::str
 		return true;
 	}
 
+	impl->demuxer.setAssumeDescrambled(false);
+
 	try {
 		auto acasHandler = std::make_unique<AcasHandler>();
 		std::unique_ptr<ISmartCard> smartCard;
@@ -154,11 +156,18 @@ bool Mmt4kConverter::Init(const std::string& smartCardReaderName, const std::str
 
 void Mmt4kConverter::Push(const uint8_t* data, size_t size)
 {
+	if (!data || size == 0) {
+		return;
+	}
 	impl->inputBuffer.insert(impl->inputBuffer.end(), data, data + size);
 
 	MmtTlv::Common::ReadStream input(impl->inputBuffer);
 	while (!input.isEof()) {
+		const size_t before = input.leftBytes();
 		if (impl->demuxer.demux(input) == MmtTlv::DemuxStatus::NotEnoughBuffer) {
+			break;
+		}
+		if (input.leftBytes() == before) {
 			break;
 		}
 	}
