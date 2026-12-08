@@ -95,50 +95,52 @@ std::string make_channel_url(DWORD space, DWORD ch, int decode, json& data, bool
 
 	if (space < g_SpaceTypes.size() && ch < g_SpaceTypes[space].channel_indices.size())
 	{
-		auto index = g_SpaceTypes[space].channel_indices[ch];
+		const auto index = g_SpaceTypes[space].channel_indices[ch];
 
-		auto ch_json = data[index];
-
-		if (!ch_json.is_null())
+		if (data.is_array() && index < data.size() && data[index].is_object())
 		{
-			if (!ch_json.contains("serviceId")) // channels mode
+			const auto& ch_json = data[index];
+			const auto sid_it = ch_json.find("serviceId");
+			if (sid_it == ch_json.end()) // channels mode
 			{
-				auto type_json = ch_json["type"];
-				if (type_json.is_string())
+				const auto type_it = ch_json.find("type");
+				if (type_it != ch_json.end() && type_it->is_string())
 				{
-					std::string type = ch_json["type"].get<std::string>();
+					std::string type = type_it->get<std::string>();
 					bool isMmt = is_mmt_type(type);
 					if (pIsMmt) *pIsMmt = isMmt;
 					int effectiveDecode = isMmt ? 0 : decode;
 
-					auto channel_json = ch_json["channel"];
-					if (channel_json.is_string()) // channelは文字列
+					const auto channel_it = ch_json.find("channel");
+					if (channel_it != ch_json.end() && channel_it->is_string()) // channelは文字列
 					{
-						url = "/api/channels/" + type + "/" + channel_json.get<std::string>() + "/stream?decode=" + std::to_string(effectiveDecode);
+						url = "/api/channels/" + type + "/" + channel_it->get<std::string>() + "/stream?decode=" + std::to_string(effectiveDecode);
 					}
 				}
 			}
-			else if (ch_json.contains("channel")) // services mode
+			else // services mode
 			{
-				auto channel_detail = ch_json["channel"];
-
-				auto type_json = channel_detail["type"];
-				if (type_json.is_string())
+				const auto detail_it = ch_json.find("channel");
+				if (detail_it != ch_json.end() && detail_it->is_object())
 				{
-					std::string type = channel_detail["type"].get<std::string>();
-					bool isMmt = is_mmt_type(type);
-					if (pIsMmt) *pIsMmt = isMmt;
-					int effectiveDecode = isMmt ? 0 : decode;
-
-					auto channel_json = channel_detail["channel"];
-					if (channel_json.is_string()) // channelは文字列
+					const auto& channel_detail = *detail_it;
+					const auto type_it = channel_detail.find("type");
+					if (type_it != channel_detail.end() && type_it->is_string())
 					{
-						std::string channel = channel_detail["channel"].get<std::string>();
+						std::string type = type_it->get<std::string>();
+						bool isMmt = is_mmt_type(type);
+						if (pIsMmt) *pIsMmt = isMmt;
+						int effectiveDecode = isMmt ? 0 : decode;
 
-						auto sid_json = ch_json["serviceId"];
-						if (sid_json.is_number())
+						const auto channel_it = channel_detail.find("channel");
+						if (channel_it != channel_detail.end() && channel_it->is_string()) // channelは文字列
 						{
-							url = "/api/channels/" + type + "/" + channel + "/services/" + std::to_string(sid_json.get<int>()) + "/stream?decode=" + std::to_string(effectiveDecode);
+							std::string channel = channel_it->get<std::string>();
+
+							if (sid_it->is_number())
+							{
+								url = "/api/channels/" + type + "/" + channel + "/services/" + std::to_string(sid_it->get<int>()) + "/stream?decode=" + std::to_string(effectiveDecode);
+							}
 						}
 					}
 				}
@@ -692,22 +694,29 @@ void CBonTuner::InitChannel()
 		std::u8string type_name;
 
 		// チューナ空間名を取得
-		if (!i.contains("serviceId")) // channels mode
+		if (i.is_object())
 		{
-			auto type = i["type"];
-			if (!type.is_null() && type.is_string())
+			if (!i.contains("serviceId")) // channels mode
 			{
-				type_name = (char8_t *)type.get<std::string>().c_str();
+				const auto type_it = i.find("type");
+				if (type_it != i.end() && type_it->is_string())
+				{
+					const std::string s = type_it->get<std::string>();
+					type_name.assign(reinterpret_cast<const char8_t *>(s.data()), s.size());
+				}
 			}
-		}
-		else if (i.contains("channel")) // services mode
-		{
-			auto channel = i["channel"];
-
-			auto type = channel["type"];
-			if (!type.is_null() && type.is_string())
+			else // services mode
 			{
-				type_name = (char8_t *)type.get<std::string>().c_str();
+				const auto ch_it = i.find("channel");
+				if (ch_it != i.end() && ch_it->is_object())
+				{
+					const auto type_it = ch_it->find("type");
+					if (type_it != ch_it->end() && type_it->is_string())
+					{
+						const std::string s = type_it->get<std::string>();
+						type_name.assign(reinterpret_cast<const char8_t *>(s.data()), s.size());
+					}
+				}
 			}
 		}
 
@@ -1153,18 +1162,18 @@ LPCWSTR CBonTuner::EnumChannelName(const DWORD dwSpace, const DWORD dwChannel)
 	if (dwSpace < g_SpaceTypes.size() && dwChannel < g_SpaceTypes[dwSpace].channel_indices.size())
 	{
 		static std::wstring wChannelName;
-		auto index = g_SpaceTypes[dwSpace].channel_indices[dwChannel];
+		const auto index = g_SpaceTypes[dwSpace].channel_indices[dwChannel];
 
-		auto ch_json = g_Channel_JSON[index];
-
-		if (!ch_json.is_null())
+		if (g_Channel_JSON.is_array() && index < g_Channel_JSON.size() && g_Channel_JSON[index].is_object())
 		{
-			auto name = ch_json["name"];
+			const auto& ch_json = g_Channel_JSON[index];
+			const auto name_it = ch_json.find("name");
 
-			if (name.is_string())
+			if (name_it != ch_json.end() && name_it->is_string())
 			{
-				wChannelName = utf8_to_wstring((char8_t *)name.get<std::string>().c_str());
-	
+				const std::string s = name_it->get<std::string>();
+				wChannelName = utf8_to_wstring(std::u8string(reinterpret_cast<const char8_t *>(s.data()), s.size()));
+
 				return wChannelName.c_str();
 			}
 		}
