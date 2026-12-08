@@ -1314,16 +1314,18 @@ DWORD WINAPI CBonTuner::MmtConvertThread(LPVOID pParam)
 
 	::WaitForSingleObject(pThis->m_hStartIoEvent, INFINITE);
 
+	// 変換済みキューが上限に達している間は生データの取り出しを止め、
+	// 受信リング→TCP受信バッファへとバックプレッシャーをかける。
+	// 上限判定は変換後に既に取っているm_MmtLockの区間内で行い、ループ毎に
+	// 余分にロックを取らない(上限超過中だけ、待機後に取り直して再判定する)
+	bool bQueueFull = false;
+
 	while (pThis->m_bLoopIoThread) {
 
-		// 変換済みキューが上限に達している場合はバックプレッシャーをかける
-		bool bQueueFull = false;
-		{
-			CAutoLock lock(pThis->m_MmtLock);
-			bQueueFull = (pThis->m_MmtOutputQueue.size() >= MAX_MMT_OUTPUT_QUEUE_BYTES);
-		}
 		if (bQueueFull) {
 			::Sleep(REQPOLLINGWAIT);
+			CAutoLock lock(pThis->m_MmtLock);
+			bQueueFull = (pThis->m_MmtOutputQueue.size() >= MAX_MMT_OUTPUT_QUEUE_BYTES);
 			continue;
 		}
 
@@ -1365,6 +1367,7 @@ DWORD WINAPI CBonTuner::MmtConvertThread(LPVOID pParam)
 				bHasOutput = true;
 			}
 		}
+		bQueueFull = (pThis->m_MmtOutputQueue.size() >= MAX_MMT_OUTPUT_QUEUE_BYTES);
 		::LeaveCriticalSection(&pThis->m_MmtLock);
 		if (bHasOutput && pThis->m_hOnStreamEvent) {
 			::SetEvent(pThis->m_hOnStreamEvent);
