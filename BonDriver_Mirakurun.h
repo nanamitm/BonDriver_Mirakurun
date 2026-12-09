@@ -138,6 +138,7 @@ protected:
 		AsyncIoReq *pNext;
 	};
 
+	void CloseStream(void);
 	AsyncIoReq * AllocIoReqBuff(const DWORD dwBuffNum);
 	void FreeIoReqBuff(AsyncIoReq *pBuff);
 
