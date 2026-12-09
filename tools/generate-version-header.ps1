@@ -49,14 +49,21 @@ $content = "#define ${Name}_VERSION_STRING `"$version`"`r`n" +
 # time: take turns, so that one writes it and the others find it current.
 $fullPath = [IO.Path]::GetFullPath($OutFile)
 $sha = [Security.Cryptography.SHA1]::Create()
-$key = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($fullPath.ToLowerInvariant()))).Replace('-', '')
+try {
+    $key = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($fullPath.ToLowerInvariant()))).Replace('-', '')
+}
+finally {
+    $sha.Dispose()
+}
 $mutex = New-Object Threading.Mutex($false, "Local\generate-version-header-$key")
+$acquired = $false
 try {
     try {
-        [void]$mutex.WaitOne()
+        $acquired = $mutex.WaitOne()
     }
     catch [Threading.AbandonedMutexException] {
         # a previous run was killed while holding it
+        $acquired = $true
     }
     if ((Test-Path -LiteralPath $fullPath) -and [IO.File]::ReadAllText($fullPath) -ceq $content) {
         return
@@ -69,6 +76,8 @@ try {
     Write-Host "${Name} version: $version"
 }
 finally {
-    $mutex.ReleaseMutex()
+    if ($acquired) {
+        $mutex.ReleaseMutex()
+    }
     $mutex.Dispose()
 }
