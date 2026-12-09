@@ -50,7 +50,7 @@ typedef struct
 
 typedef std::vector<TSpaceType> TSpaceTypes;
 typedef TSpaceTypes::iterator  TSpaceTypesI;
-TSpaceTypes g_SpaceTypes;
+inline TSpaceTypes g_SpaceTypes;
 
 #define MAX_HOST_LEN	256
 #define MAX_PORT_LEN	8
@@ -59,7 +59,7 @@ static char g_ServerPort[MAX_PORT_LEN];
 static int g_DecodeB25;
 static int g_Priority;
 static int g_Service_Split;
-json g_Channel_JSON;
+inline json g_Channel_JSON;
 static int g_MagicPacket_Enable;
 static char g_MagicPacket_TargetMAC[18];
 static char g_MagicPacket_TargetIP[16];
