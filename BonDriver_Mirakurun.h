@@ -202,6 +202,7 @@ protected:
 	// AddTSBuff()の高頻度呼び出しから読むため、ロックを取らずに読めるatomicにする。
 	std::atomic<bool> m_bMmtStreamAvailable{ false };
 	std::unique_ptr<Mmt4kConverter> m_pMmt4kConverter;
+	bool m_bMmtConverterInit = false;
 
 	// MmtConvertThreadが生の受信データをMMT/TLV→TS変換し、ここに貯める。
 	// GetTsStream()はこれを払い出すだけで、重い変換処理自体は行わない
